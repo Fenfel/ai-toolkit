@@ -776,7 +776,9 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
                     buf = buf.to("cpu")
                 if torch.cuda.is_available() and not buf.is_pinned():
                     try:
-                        buf = buf.pin_memory()
+                        pass  # diagnostic: keep pageable storage (full pinning
+                        # exhausts RAM on 64 GB; needs a bounded shared
+                        # pinned staging buffer instead)
                     except RuntimeError as e:
                         print(
                             f"[MM-DIAG] PIN FAILED module={type(module).__name__} "
