@@ -277,7 +277,15 @@ def offload_tensors(
     """
     for tensor in get_offload_tensors(module):
         if allocator is None:
-            tensor.data = tensor.data.to(device=device, non_blocking=non_blocking)
+            try:
+                tensor.data = tensor.data.to(device=device, non_blocking=non_blocking)
+            except Exception as e:
+                raise RuntimeError(
+                    f"offload_tensors move failed: {type(module).__name__} "
+                    f"shape={tuple(tensor.shape)} dtype={tensor.dtype} "
+                    f"src={tensor.device} dst={device} contig={tensor.is_contiguous()} "
+                    f"stride={tensor.stride()}"
+                ) from e
         else:
             new_tensor = allocator(tensor)
             new_tensor.copy_(tensor.data, non_blocking=non_blocking)
@@ -844,6 +852,18 @@ class LayerOffloadConductor:
 
         self.__is_active = False
 
+        # Execution-order discovery. Attach-time block-list order can differ
+        # from real execution order (flux3 interleaves content/txt/single per
+        # depth; the ring windows assume execution order). Until one full
+        # pass has been observed, the conductor does synchronous per-layer
+        # bouncing (correct, not fast), records the call order, and rebuilds
+        # the strategy/windows at the start of the next pass.
+        self.__order_known = False
+        self.__discovery_complete = False
+        self.__observed_order: list[nn.Module] = []
+        self.__observed_ids: set[int] = set()
+        self.__index_of: dict[int, int] = {}
+
     def offload_activated(self) -> bool:
         return self.__offload_activations or self.__offload_layers
 
@@ -989,6 +1009,108 @@ class LayerOffloadConductor:
         self.__layer_activations_included_offload_param_indices_map.append(
             included_offload_param_indices
         )
+        self.__index_of[id(layer)] = len(self.__layers) - 1
+
+    def resolve_index(self, layer: nn.Module) -> int:
+        """Current conductor index of a block object (indices change when the
+        learned execution order reorders layers)."""
+        return self.__index_of[id(layer)]
+
+    # -- execution-order discovery -----------------------------------------
+
+    def __note_new_call(self, keep_graph: bool):
+        if self.__discovery_complete and not self.__order_known:
+            self.__rebuild_windows()
+        if not self.__order_known or not self.__streaming_enabled:
+            return
+        if self.__async_transfer:
+            self.__layer_transfer_stream.wait_stream(self.__train_stream)
+        self.__wait_all_layer_transfers()
+        self.__clear_activations()
+        self.__is_forward_pass = True
+        self.__keep_graph = keep_graph
+
+    def __note_execution(self, layer_index: int):
+        layer = self.__layers[layer_index]
+        if id(layer) in self.__observed_ids:
+            return
+        self.__observed_ids.add(id(layer))
+        self.__observed_order.append(layer)
+        if len(self.__observed_order) >= len(self.__layers):
+            self.__discovery_complete = True
+
+    def __naive_stage(self, layer_index: int):
+        """Discovery-phase staging: synchronous move, plain tensors (no ring)."""
+        cur = self.__layer_device_map[layer_index]
+        if cur is not None and device_equals(cur, self.__train_device):
+            return
+        with torch.no_grad():
+            layer = self.__layers[layer_index]
+            for module in layer.modules():
+                # allocator=None: plain synchronous .to() move (clone_tensor_allocator would clone on the source device)
+                offload_tensors(module, self.__train_device, non_blocking=False)
+            self.__layer_device_map[layer_index] = self.__train_device
+
+    def __naive_release(self, layer_index: int):
+        cur = self.__layer_device_map[layer_index]
+        if cur is None or not device_equals(cur, self.__train_device):
+            return
+        if not self.__offload_layers:
+            return
+        with torch.no_grad():
+            layer = self.__layers[layer_index]
+            for module in layer.modules():
+                offload_tensors(module, self.__temp_device, non_blocking=False)
+            self.__layer_device_map[layer_index] = self.__temp_device
+
+    def __rebuild_windows(self):
+        """Re-order layers to the observed execution order and rebuild the
+        offload strategy + ring windows. No-op if the order already matches."""
+        old = self.__layers
+        if [id(l) for l in self.__observed_order] == [id(l) for l in old]:
+            self.__order_known = True
+            self.__observed_order = []
+            self.__observed_ids.clear()
+            return
+
+        new_layers = list(self.__observed_order)
+
+        self.__wait_all_layer_transfers()
+        self.__train_device_layer_allocator.deallocate_cache()
+        self.__temp_device_layer_allocator.deallocate_cache()
+        self.__temp_device_activations_allocator.deallocate_cache()
+        self.__train_device_layer_allocator = StaticLayerAllocator(
+            self.__train_device
+        )
+        self.__temp_device_layer_allocator = StaticLayerAllocator(
+            self.__temp_device
+        )
+        self.__temp_device_activations_allocator = StaticActivationAllocator(
+            self.__temp_device
+        )
+
+        # park everything on CPU; materialize() below re-places layers
+        # through the fresh windows from a clean state
+        self.__module_to_device_except_layers(self.__temp_device)
+        with torch.no_grad():
+            for layer in new_layers:
+                layer.to(self.__temp_device)
+
+        self.__layers = new_layers
+        self.__layer_device_map = [None] * len(new_layers)
+        self.__layer_train_event_map = [SyncEvent() for _ in new_layers]
+        self.__layer_transfer_event_map = [SyncEvent() for _ in new_layers]
+        self.__layer_activations_included_offload_param_indices_map = [
+            [] for _ in new_layers
+        ]
+        self.__index_of = {id(l): i for i, l in enumerate(new_layers)}
+        self.__observed_order = []
+        self.__observed_ids.clear()
+        self.__discovery_complete = False
+        self.__order_known = True
+        self.__is_active = False
+        torch_gc()
+        self.materialize()
 
     def start_forward(self, keep_graph: bool):
         if not self.__is_active or not self.__streaming_enabled:
@@ -1002,8 +1124,24 @@ class LayerOffloadConductor:
         self.__is_forward_pass = True
         self.__keep_graph = keep_graph
 
-    def before_layer(self, layer_index: int, call_index: int, activations: Any) -> Any:
+    def before_layer(
+        self,
+        layer_index: int,
+        call_index: int,
+        activations: Any,
+        keep_graph: bool = False,
+    ) -> Any:
         if not self.__is_active or not self.__streaming_enabled:
+            return activations
+
+        if call_index not in self.__call_index_layer_index_map:
+            self.__note_new_call(keep_graph)
+
+        if not self.__order_known:
+            # discovery pass: record execution order, synchronous bounce
+            self.__note_execution(layer_index)
+            if self.__offload_layers:
+                self.__naive_stage(layer_index)
             return activations
 
         self.__call_index_layer_index_map[call_index] = layer_index
@@ -1058,12 +1196,23 @@ class LayerOffloadConductor:
             ):
                 self.__schedule_layer_to(i, self.__train_device, is_forward=self.__is_forward_pass)
 
+            # The strategy's wait-ahead assumes weights were pre-staged by a
+            # previous pass (training recompute). On inference-only passes
+            # (sampling) and on the very first call, the current layer's H2D
+            # copy may have just been scheduled above on the transfer stream —
+            # the compute stream must not race it.
+            self.__wait_layer_transfer(layer_index)
+
         return activations
 
     def after_layer(self, layer_index: int, call_index: int, activations: Any):
         if not self.__streaming_enabled:
             return
         if not self.__is_active:
+            return
+
+        if not self.__order_known:
+            self.__naive_release(layer_index)
             return
 
         if self.__async_transfer:
@@ -1364,12 +1513,13 @@ class OffloadCheckpointLayer:
         )
 
     def __checkpointing_forward(self, dummy: torch.Tensor, call_id: int, *args):
-        if self.layer_index == 0 and not torch.is_grad_enabled():
-            self.conductor.start_forward(True)
+        layer_index = self.conductor.resolve_index(self.block)
 
-        args = self.conductor.before_layer(self.layer_index, call_id, args)
+        args = self.conductor.before_layer(
+            layer_index, call_id, args, keep_graph=True
+        )
         output = self.orig_forward(*args)
-        self.conductor.after_layer(self.layer_index, call_id, args)
+        self.conductor.after_layer(layer_index, call_id, args)
 
         # reentrant checkpointing requires an output with grad_fn; a block
         # without trainable parameters (layer filter) would not have one
@@ -1395,12 +1545,10 @@ class OffloadCheckpointLayer:
                 use_reentrant=True,
             )
         else:
-            if self.layer_index == 0:
-                self.conductor.start_forward(False)
-
-            args = self.conductor.before_layer(self.layer_index, call_id, args)
+            layer_index = self.conductor.resolve_index(self.block)
+            args = self.conductor.before_layer(layer_index, call_id, args)
             output = self.orig_forward(*args)
-            self.conductor.after_layer(self.layer_index, call_id, args)
+            self.conductor.after_layer(layer_index, call_id, args)
             return output
 
 
