@@ -1753,6 +1753,22 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.hook_before_model_load()
         model_config_to_load = copy.deepcopy(self.model_config)
 
+        # The conductor streams FROZEN base weights only; its wiring lives in
+        # the network-setup branch, so with no LoRA/adapter network (full
+        # fine-tuning) it never attaches. Left enabled, it also forces the
+        # transformer's legacy MemoryManager offload to 0 at load time — the
+        # whole model + grads + optimizer state then sit in VRAM: step 0 runs
+        # fast, then the allocator thrashes (per-step times climb until the
+        # process dies). Turn it off early so legacy layer_offloading works.
+        if getattr(model_config_to_load, "layer_offloading_conductor", False) and self.network_config is None:
+            model_config_to_load.layer_offloading_conductor = False
+            self.model_config.layer_offloading_conductor = False
+            print_acc(
+                "layer_offloading_conductor requires a LoRA/adapter network "
+                "(only frozen base weights can be streamed) — none configured. "
+                "Disabling the conductor; using legacy layer_offloading instead."
+            )
+
         if self.is_fine_tuning or self.train_config.merge_network_on_save:
             # get the latest checkpoint
             # check to see if we have a latest save
