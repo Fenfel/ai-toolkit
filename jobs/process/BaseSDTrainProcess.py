@@ -2146,6 +2146,78 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         self.device_torch
                     )
 
+                if getattr(self.model_config, "layer_offloading_conductor", False):
+                    # OneTrainer-style async block offloading on the
+                    # transformer: replaces per-layer MemoryManager bouncing
+                    # with pinned-CPU <-> GPU ring streaming on CUDA streams.
+                    if not self.train_config.gradient_checkpointing:
+                        raise ValueError(
+                            "model.layer_offloading_conductor requires "
+                            "train.gradient_checkpointing: true — the conductor's "
+                            "block wrappers ARE the gradient checkpointing and the "
+                            "backward pass depends on block recomputation to stream "
+                            "weights back in."
+                        )
+                    from toolkit.memory_management import attach_layer_offload_conductor
+                    _conductor_unet = getattr(self.sd, "unet", None) or getattr(self.sd, "transformer", None)
+                    _conductor_names = None
+                    if _conductor_unet is None:
+                        # models like hidream_o1 keep the transformer under a plain
+                        # attribute and expose dotted block paths — rebase the first
+                        # attribute hop so the conductor attaches to the transformer
+                        # module itself (never the sd wrapper: it also holds TE/VAE)
+                        _hook = getattr(self.sd, "get_transformer_block_names", None)
+                        _names = _hook() if callable(_hook) else None
+                        if _names and all("." in n for n in _names):
+                            _first = _names[0].split(".")[0]
+                            _inner = getattr(self.sd, _first, None)
+                            if isinstance(_inner, torch.nn.Module) and all(
+                                n.startswith(_first + ".") for n in _names
+                            ):
+                                _conductor_unet = _inner
+                                _conductor_names = [
+                                    n[len(_first) + 1:] for n in _names
+                                ]
+                    if _conductor_unet is None:
+                        raise ValueError(
+                            "model.layer_offloading_conductor is enabled but the "
+                            f"model ({type(self.sd)}) exposes no unet/transformer to wrap"
+                        )
+                    _conductor = attach_layer_offload_conductor(
+                        _conductor_unet,
+                        self.device_torch,
+                        offload_fraction=self.model_config.layer_offloading_conductor_fraction,
+                        activation_offloading=self.model_config.layer_offloading_conductor_activation_offloading,
+                        async_transfer=self.model_config.layer_offloading_conductor_async,
+                        checkpointing=self.train_config.gradient_checkpointing,
+                        block_names=_conductor_names,
+                    )
+                    if _conductor is None:
+                        raise ValueError(
+                            "model.layer_offloading_conductor is enabled but no "
+                            "transformer blocks were found on "
+                            f"{type(_conductor_unet)} — the conductor needs "
+                            "get_transformer_block_names() or a known block-list attribute"
+                        )
+                    _cs = _conductor.get_stats()
+                    _gb = 1024.0 ** 3
+                    print_acc(
+                        "Conductor offloading active: "
+                        f"layers={_cs.get('num_layers')}, "
+                        f"transformer={_cs.get('model_bytes', 0) / _gb:.1f}GB, "
+                        f"GPU ring<={_cs.get('gpu_ring_bytes', 0) / _gb:.1f}GB, "
+                        f"pinned CPU<={_cs.get('pinned_cpu_bytes', 0) / _gb:.1f}GB, "
+                        f"async={self.model_config.layer_offloading_conductor_async}"
+                    )
+                    if self.model_config.layer_offloading_conductor_fraction < 0.1:
+                        print_acc(
+                            "Conductor WARNING: offload fraction "
+                            f"{self.model_config.layer_offloading_conductor_fraction} ≈ 0 "
+                            "means NOTHING is streamed — the full transformer stays "
+                            "resident and the conductor only adds overhead. Raise "
+                            "layer_offloading_conductor_fraction (0.5-1.0 typical)."
+                        )
+
             if self.embed_config is not None:
                 # we are doing embedding training as well
                 self.embedding = Embedding(

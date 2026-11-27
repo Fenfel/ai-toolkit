@@ -217,18 +217,56 @@ def quantize_nvfp4(
 
 
 _e4m3_triton_ok_cache = {}
+_e4m3_probe_kernel = None
 
 
 def _e4m3_triton_ok(device) -> bool:
     """Whether triton can compile kernels that touch fp8e4nv (e4m3) on this
-    device — sm_89+ (Ada and newer). Older architectures raise a
-    CompilationError at kernel-build time, so they must take the torch path."""
+    device.
+
+    Historically this was a capability check (sm_89+: the PTX cvt instructions
+    for e4m3 are Ada+) because older triton died with a CompilationError at
+    kernel-build time. Modern triton (3.7+ / triton-windows) LOWERS the e4m3
+    conversion with software emulation on Ampere (verified on an RTX 3090:
+    the fused nvfp4 act-quant and dequant kernels compile and are
+    bit-identical to the torch path), so a static capability gate silently
+    disables a fast path that works. Probe instead: compile+run a tiny
+    e4m3-touching kernel once per device and keep the torch fallback only if
+    the probe fails (old triton, exotic driver).
+    """
     key = str(device)
     if key not in _e4m3_triton_ok_cache:
+        ok = False
         try:
-            _e4m3_triton_ok_cache[key] = torch.cuda.get_device_capability(device) >= (8, 9)
+            if _triton_available():
+                global _e4m3_probe_kernel
+                if _e4m3_probe_kernel is None:
+                    import triton
+                    import triton.language as tl
+
+                    @triton.jit
+                    def _probe(x_ptr, y_ptr, BLOCK: tl.constexpr):
+                        offs = tl.arange(0, BLOCK)
+                        v = tl.load(x_ptr + offs).to(tl.float8e4nv)
+                        tl.store(y_ptr + offs, v.to(tl.float32))
+
+                    _e4m3_probe_kernel = _probe
+
+                # exact-representable e4m3 values, both signs
+                x = torch.tensor(
+                    [1.0, -1.0, 2.0, 0.5, -2.0, 4.0, 0.25, 6.0,
+                     1.0, -1.0, 2.0, 0.5, -2.0, 4.0, 0.25, 6.0],
+                    device=device,
+                    dtype=torch.float32,
+                )
+                y = torch.empty_like(x)
+                _e4m3_probe_kernel[(1,)](x, y, BLOCK=16)
+                # must match torch's own e4m3 conversion bit-for-bit
+                expected = x.to(torch.float8_e4m3fn).to(torch.float32)
+                ok = bool(torch.equal(y, expected))
         except Exception:
-            _e4m3_triton_ok_cache[key] = False
+            ok = False
+        _e4m3_triton_ok_cache[key] = ok
     return _e4m3_triton_ok_cache[key]
 
 

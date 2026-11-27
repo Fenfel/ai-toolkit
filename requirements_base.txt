@@ -23,6 +23,10 @@ prodigyopt
 controlnet_aux==0.0.10
 python-dotenv
 bitsandbytes
+# fused quant kernels (ConvRot/Ostris fp4/fp8 triton kernels). Official `triton`
+# wheels are Linux-only; on Windows use the triton-windows build (same API).
+triton-windows; sys_platform == 'win32'
+triton; sys_platform == 'linux'
 hf_transfer
 lpips
 pytorch_fid

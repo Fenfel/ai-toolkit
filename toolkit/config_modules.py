@@ -744,6 +744,19 @@ class ModelConfig:
         self.layer_offloading_transformer_percent = kwargs.get("layer_offloading_transformer_percent", 1.0)
         self.layer_offloading_text_encoder_percent = kwargs.get("layer_offloading_text_encoder_percent", 1.0)
 
+        # OneTrainer-style async layer offloading (block-resident streaming via
+        # CUDA streams) instead of per-layer weight bouncing. Replaces the
+        # MemoryManager path for the transformer; see
+        # toolkit/memory_management/layer_offload_conductor.py
+        self.layer_offloading_conductor = kwargs.get("layer_offloading_conductor", False)
+        # fraction of transformer blocks kept in (pinned) RAM: 0 keeps all
+        # resident on the gpu, 1 streams them all through a minimum window
+        self.layer_offloading_conductor_fraction = kwargs.get("layer_offloading_conductor_fraction", 1.0)
+        self.layer_offloading_conductor_async = kwargs.get("layer_offloading_conductor_async", True)
+        self.layer_offloading_conductor_activation_offloading = kwargs.get(
+            "layer_offloading_conductor_activation_offloading", False
+        )
+
         # can be used to load the extras like text encoder or vae from here
         # only setup for some models but will prevent having to download the te for
         # 20 different model variants

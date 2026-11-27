@@ -213,6 +213,10 @@ export interface ModelConfig {
   layer_offloading?: boolean;
   layer_offloading_transformer_percent?: number;
   layer_offloading_text_encoder_percent?: number;
+  layer_offloading_conductor?: boolean;
+  layer_offloading_conductor_fraction?: number;
+  layer_offloading_conductor_activation_offloading?: boolean;
+  layer_offloading_conductor_async?: boolean;
   assistant_lora_path?: string;
   unconditional_lora_path?: string;
   compile?: boolean;

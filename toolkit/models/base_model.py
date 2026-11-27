@@ -1785,6 +1785,10 @@ class BaseModel:
                     qtype = f"{qtype}|{mc.accuracy_recovery_adapter}"
             if mc.layer_offloading:
                 offload = mc.layer_offloading_transformer_percent
+            if getattr(mc, "layer_offloading_conductor", False):
+                # the conductor owns block placement after training setup;
+                # MemoryManager must not attach to the transformer at load
+                offload = 0.0
         elif role == "te":
             if mc.quantize_te:
                 qtype = mc.qtype_te

@@ -48,6 +48,10 @@ export const handleModelArchChange = (
       delete newModel.layer_offloading;
       delete newModel.layer_offloading_text_encoder_percent;
       delete newModel.layer_offloading_transformer_percent;
+      delete newModel.layer_offloading_conductor;
+      delete newModel.layer_offloading_conductor_fraction;
+      delete newModel.layer_offloading_conductor_activation_offloading;
+      delete newModel.layer_offloading_conductor_async;
       setJobConfig(newModel, 'config.process[0].model');
     }
   } else {
