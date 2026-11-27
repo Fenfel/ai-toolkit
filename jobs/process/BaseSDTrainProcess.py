@@ -282,6 +282,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
     def sample(self, step=None, is_first=False):
         if not self.accelerator.is_main_process:
             return
+        self._sample_inner(step, is_first)
+
+    def _sample_inner(self, step=None, is_first=False):
         flush()
         sample_folder = os.path.join(self.save_root, 'samples')
         gen_img_config_list = []
@@ -816,6 +819,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
             # expose to the model: models that run an EMA-teacher forward during training
             # (e.g. wan21_pixel self_flow) read it from here
             self.sd.ema = self.ema
+
+    def cache_static_prompt_embeddings(self):
+        # staged loading calls this while the text encoder is still loaded, to
+        # pre-encode every static embedding (unconditional/blank/trigger/DOP +
+        # sample prompts) the train loop and sampler need at train time.
+        # SDTrainer overrides with its native unload-path logic; no-op here.
+        pass
 
     def before_dataset_load(self):
         pass
@@ -1794,7 +1804,23 @@ class BaseSDTrainProcess(BaseTrainProcess):
         
         self.hook_after_sd_init_before_load()
         # run base sd process run
-        self.sd.load_model()
+        # staged loading: TE + VAE -> cache embeddings/latents -> release ->
+        # transformer last. full offload page-locks all weights; loading the
+        # transformer and TE at once can exceed physical RAM.
+        staged_loading = bool(getattr(self.train_config, 'staged_loading', False))
+        if staged_loading and not hasattr(self.sd, 'load_caching_components'):
+            print("staged_loading requested but this model has no staged API; "
+                  "loading normally")
+            staged_loading = False
+        if staged_loading and self.train_config.train_text_encoder:
+            print("staged_loading disabled when train_text_encoder is on; "
+                  "loading normally")
+            staged_loading = False
+        if staged_loading:
+            self.sd.load_caching_components()
+        else:
+            self.sd.load_model()
+        self.staged_loading = staged_loading
         
         self.sd.add_after_sample_image_hook(self.sample_step_hook)
 
@@ -1807,10 +1833,60 @@ class BaseSDTrainProcess(BaseTrainProcess):
         text_encoder = self.sd.text_encoder
         noise_scheduler = self.sd.noise_scheduler
 
+        if staged_loading:
+            # run the datasets' epoch-0 caching (text embeddings + latents +
+            # validation cache) while only TE + VAE are resident, then free
+            # them before the transformer pins its own weights.
+            print("Staged loading: caching dataset text embeddings and latents "
+                  "before the transformer loads")
+            self.before_dataset_load()
+            if getattr(self.sd, 'require_pixel_tensor_cache', False):
+                for ds_list in [self.datasets, self.datasets_reg]:
+                    if ds_list is None:
+                        continue
+                    for ds in ds_list:
+                        if not (ds.cache_latents or ds.cache_latents_to_disk):
+                            continue
+                        if not ds.cache_tensors_to_disk:
+                            print_acc(
+                                f"Model requires cached pixel tensors: forcing "
+                                f"cache_tensors_to_disk on dataset {ds.folder_path}"
+                            )
+                            ds.cache_tensors_to_disk = True
+            if self.datasets is not None:
+                self.data_loader = get_dataloader_from_datasets(
+                    self.datasets, self.train_config.batch_size, self.sd,
+                    pool_datasets=self.train_config.pool_datasets,
+                )
+            if self.datasets_reg is not None:
+                self.data_loader_reg = get_dataloader_from_datasets(
+                    self.datasets_reg, self.train_config.batch_size, self.sd,
+                    pool_datasets=self.train_config.pool_datasets,
+                )
+            # cache validation embeds/latents here; the TE is freed below
+            self.setup_validation()
+            # cache every static embedding the train loop and sampler need
+            # from the TE (unconditional/blank/trigger/DOP embeds + sample
+            # prompt cache) before it is released. SDTrainer overrides this
+            # with its native unload-path logic.
+            self.cache_static_prompt_embeddings()
+            from toolkit.util.memlog import memlog
+            memlog("all caches done, TE about to release", model=self.sd.text_encoder[0])
+            self.sd.release_caching_components()
+            self.sd.load_diffusion_model()
+            memlog("transformer loaded (staged phase 3)", model=self.sd.unet)
+            # refresh the local refs; the TE is a FakeTextEncoder stub now
+            unet = self.sd.unet
+            vae = self.sd.vae
+            tokenizer = self.sd.tokenizer
+            text_encoder = self.sd.text_encoder
+            flush()
+
         if self.train_config.xformers:
             if vae is not None:
                 vae.enable_xformers_memory_efficient_attention()
-            unet.enable_xformers_memory_efficient_attention()
+            if unet is not None:
+                unet.enable_xformers_memory_efficient_attention()
             if isinstance(text_encoder, list):
                 for te in text_encoder:
                     # if it has it
@@ -1888,7 +1964,16 @@ class BaseSDTrainProcess(BaseTrainProcess):
         elif text_encoder is not None:
             text_encoder.requires_grad_(False)
             text_encoder.eval()
-        unet.to(self.device_torch, dtype=dtype)
+        # Ostris stores quantized weights in floating-point buffers. A generic
+        # dtype cast converts FP8 storage to BF16/FP32 and inflates CPU RAM.
+        # The loader already set the non-quantized parameter/compute dtype.
+        from toolkit.util.memlog import memlog
+        memlog("before training model placement", model=unet)
+        if any(getattr(m, "is_ostris_quantized", False) for m in unet.modules()):
+            unet.to(self.device_torch)
+        else:
+            unet.to(self.device_torch, dtype=dtype)
+        memlog("after training model placement", model=unet)
         unet.requires_grad_(False)
         unet.eval()
         if vae is not None:
@@ -2240,37 +2325,40 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         # cache validation latents and embeddings now, the vae and text encoder
         # may be dumped before the train loop starts
-        self.setup_validation()
+        if not staged_loading:
+            # staged mode cached validation + datasets already, before the
+            # transformer was loaded
+            self.setup_validation()
 
-        ### HOOk ###
-        self.before_dataset_load()
-        if getattr(self.sd, 'require_pixel_tensor_cache', False):
-            # model needs pixel tensors at train time even with cached latents;
-            # storing them changes the latent cache key (first run re-caches)
-            for ds_list in [self.datasets, self.datasets_reg]:
-                if ds_list is None:
-                    continue
-                for ds in ds_list:
-                    if not (ds.cache_latents or ds.cache_latents_to_disk):
-                        # live-loading datasets already have pixels on the batch
+            ### HOOk ###
+            self.before_dataset_load()
+            if getattr(self.sd, 'require_pixel_tensor_cache', False):
+                # model needs pixel tensors at train time even with cached latents;
+                # storing them changes the latent cache key (first run re-caches)
+                for ds_list in [self.datasets, self.datasets_reg]:
+                    if ds_list is None:
                         continue
-                    if not ds.cache_tensors_to_disk:
-                        print_acc(
-                            f"Model requires cached pixel tensors: forcing "
-                            f"cache_tensors_to_disk on dataset {ds.folder_path}"
-                        )
-                        ds.cache_tensors_to_disk = True
-        # load datasets if passed in the root process
-        if self.datasets is not None:
-            self.data_loader = get_dataloader_from_datasets(
-                self.datasets, self.train_config.batch_size, self.sd,
-                pool_datasets=self.train_config.pool_datasets,
-            )
-        if self.datasets_reg is not None:
-            self.data_loader_reg = get_dataloader_from_datasets(
-                self.datasets_reg, self.train_config.batch_size, self.sd,
-                pool_datasets=self.train_config.pool_datasets,
-            )
+                    for ds in ds_list:
+                        if not (ds.cache_latents or ds.cache_latents_to_disk):
+                            # live-loading datasets already have pixels on the batch
+                            continue
+                        if not ds.cache_tensors_to_disk:
+                            print_acc(
+                                f"Model requires cached pixel tensors: forcing "
+                                f"cache_tensors_to_disk on dataset {ds.folder_path}"
+                            )
+                            ds.cache_tensors_to_disk = True
+            # load datasets if passed in the root process
+            if self.datasets is not None:
+                self.data_loader = get_dataloader_from_datasets(
+                    self.datasets, self.train_config.batch_size, self.sd,
+                    pool_datasets=self.train_config.pool_datasets,
+                )
+            if self.datasets_reg is not None:
+                self.data_loader_reg = get_dataloader_from_datasets(
+                    self.datasets_reg, self.train_config.batch_size, self.sd,
+                    pool_datasets=self.train_config.pool_datasets,
+                )
 
         # a fresh text-embedding cache leaves the text encoder on the gpu (the
         # datasets don't restore placement: that would bounce it per dataset).
@@ -2589,6 +2677,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     is_sample_step = False
 
                 batch_list = []
+                if self.step_num % 20 == 0:
+                    from toolkit.util.memlog import memlog
+                    memlog(f"train step {self.step_num}", model=self.sd.unet)
 
                 for b in range(self.train_config.gradient_accumulation):
                     # keep track to alternate on an accumulation step for reg   

@@ -172,6 +172,7 @@ export interface TrainConfig {
   dtype: string;
   unload_text_encoder: boolean;
   cache_text_embeddings: boolean;
+  staged_loading?: boolean;
   optimizer_params: {
     weight_decay: number;
   };

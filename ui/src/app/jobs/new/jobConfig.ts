@@ -84,6 +84,7 @@ export const defaultJobConfig: JobConfig = {
           },
           unload_text_encoder: false,
           cache_text_embeddings: false,
+          staged_loading: false,
           lr: 0.0001,
           ema_config: {
             use_ema: false,

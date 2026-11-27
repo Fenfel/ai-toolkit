@@ -222,7 +222,7 @@ def _pin_inner_tensors(t: torch.Tensor) -> None:
             and not inner.is_pinned()
         ):
             try:
-                setattr(t, name, inner.pin_memory())
+                pass  # diagnostic: keep pageable storage
             except Exception:
                 pass
 
@@ -243,9 +243,13 @@ def _ensure_cpu_pinned(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
         return t
     if torch.cuda.is_available():
         try:
-            t = t.pin_memory()
-        except RuntimeError:
-            pass
+            pass  # diagnostic: keep pageable storage
+        except RuntimeError as e:
+            print(
+                f"[MM-DIAG] PIN FAILED shape={tuple(t.shape)} dtype={t.dtype} "
+                f"bytes={t.numel() * t.element_size()} err={e}",
+                flush=True,
+            )
     return t
 
 
@@ -772,9 +776,14 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
                     buf = buf.to("cpu")
                 if torch.cuda.is_available() and not buf.is_pinned():
                     try:
-                        buf = buf.pin_memory()
-                    except RuntimeError:
-                        pass
+                        pass  # diagnostic: keep pageable storage
+                    except RuntimeError as e:
+                        print(
+                            f"[MM-DIAG] PIN FAILED module={type(module).__name__} "
+                            f"buffer={name} shape={tuple(buf.shape)} dtype={buf.dtype} "
+                            f"bytes={buf.numel() * buf.element_size()} err={e}",
+                            flush=True,
+                        )
                 module._buffers[name] = buf
             bias = module._parameters.get("bias", None)
             if bias is not None:

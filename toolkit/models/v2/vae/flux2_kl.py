@@ -358,6 +358,21 @@ class Decoder(nn.Module):
 
 class AutoEncoder(nn.Module, OstrisModelMixin):
     @classmethod
+    def convert_state_dict_on_load(cls, state_dict):
+        # checkpoints come in two namings: comfy (`decoder.up.0.block...`)
+        # and diffusers (`decoder.up_blocks.0.resnets...`). this module builds
+        # the comfy arch, so rewrite diffusers-style files (`convert_diffusers_state_dict`
+        # exists here but was never wired up)
+        if any(k.startswith("decoder.up.") for k in state_dict):
+            return state_dict
+        if any(
+            k.startswith(("decoder.up_blocks.", "encoder.down_blocks."))
+            for k in state_dict
+        ):
+            return convert_diffusers_state_dict(state_dict)
+        return state_dict
+
+    @classmethod
     def aitk_config_from_state_dict(cls, state_dict):
         # small decoder builds report 96ch at the first decoder block
         if state_dict["decoder.up.0.block.0.conv1.bias"].shape[0] == 96:

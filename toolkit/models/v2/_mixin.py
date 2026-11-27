@@ -51,10 +51,22 @@ def _markers_from_header(
     importer sees one layout."""
     import json
 
-    from safetensors import safe_open
+    # Read only the JSON header. Reopening safe_open here can create a
+    # second whole-file mapping while the weight tensors keep the first alive.
+    import struct
 
-    with safe_open(file_path, "pt") as f:
-        raw = (f.metadata() or {}).get("_quantization_metadata")
+    with open(file_path, "rb") as f:
+        prefix = f.read(8)
+        if len(prefix) != 8:
+            raise ValueError("Truncated safetensors header length")
+        header_size = struct.unpack("<Q", prefix)[0]
+        if header_size > 100_000_000 or header_size > os.fstat(f.fileno()).st_size - 8:
+            raise ValueError("Invalid safetensors header size")
+        header_bytes = f.read(header_size)
+        if len(header_bytes) != header_size:
+            raise ValueError("Truncated safetensors header")
+        header = json.loads(header_bytes)
+        raw = (header.get("__metadata__") or {}).get("_quantization_metadata")
     if raw is None:
         return state_dict
     for name, conf in json.loads(raw).get("layers", {}).items():
@@ -658,10 +670,12 @@ class OstrisModelMixin:
         holder, e.g. model_kwargs-driven archs)."""
         # comfy repacks can carry ``<attn>.comfy_attention.config`` uint8 JSON
         # blobs (e.g. {"attention": "comfy_kitchen_int8"}): ComfyUI runtime
-        # attention hints, not weights
-        state_dict = {
-            k: v for k, v in state_dict.items() if not k.endswith(".comfy_attention.config")
-        }
+        # attention hints, not weights. Delete in place so the caller's dict
+        # (and the tensors it holds) can be freed as weights get replaced,
+        # instead of the old comprehension keeping the originals alive.
+        for key in list(state_dict):
+            if key.endswith(".comfy_attention.config"):
+                del state_dict[key]
         state_dict = cls.convert_state_dict_on_load(state_dict)
         has_quant_markers = "scaled_fp8" in state_dict or any(
             k.endswith(".comfy_quant") for k in state_dict
@@ -670,7 +684,10 @@ class OstrisModelMixin:
             config = cls.aitk_config_from_state_dict(state_dict)
         if config is None:
             config = cls._load_single_file_config(config_path, subfolder)
+        from toolkit.util.memlog import memlog
+        memlog("load: before model construction")
         model = cls.aitk_from_config(config)
+        memlog("load: after model construction")
 
         if has_quant_markers:
             # pre-quantized comfy checkpoint: attach the quantized linears onto
@@ -678,16 +695,20 @@ class OstrisModelMixin:
             # (the checkpoint's bf16/fp16/fp32 mix is deliberate)
             from toolkit.util.comfy_quant_import import import_comfy_quantized_layers
 
+            memlog("load: before quantized import")
             state_dict, num_quantized = import_comfy_quantized_layers(
                 model, state_dict, orig_dtype=dtype
             )
+            memlog("load: after quantized import")
             if cls.aitk_cast_quantized_load:
                 # uniform-dtype models: the leftover (non-quantized) float
                 # tensors follow the load dtype, like the non-marker path
                 for key, value in state_dict.items():
                     if value.is_floating_point():
                         state_dict[key] = value.to(dtype=dtype)
+            memlog("load: after remainder dtype cast")
             cls._load_state_dict_with_quantized(model, state_dict)
+            memlog("load: after remainder assign")
             if cls.aitk_cast_quantized_load:
                 # the importer assigns quantized-layer biases directly at
                 # stored dtype; they must follow too (a stray fp16 bias also

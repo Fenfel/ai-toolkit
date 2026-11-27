@@ -57,6 +57,17 @@ class FakeConfig:
 
 
 class Flux2(nn.Module, OstrisModelMixin):
+    # comfy repack of the flux2-dev transformer: fp8mixed is the only
+    # diffusion file Comfy-Org publishes; its float8_e4m3fn layers live in
+    # the safetensors header (_markers_from_header synthesizes the
+    # comfy_quant markers on load)
+    aitk_comfy_repo = "Comfy-Org/Flux-2-Dev"
+    aitk_comfy_weight_names = {
+        "black-forest-labs/FLUX.2-dev": [
+            "split_files/diffusion_models/flux2_dev_fp8mixed.safetensors",
+        ],
+    }
+
     @classmethod
     def get_transformer_block_names(cls):
         return ["double_blocks", "single_blocks"]

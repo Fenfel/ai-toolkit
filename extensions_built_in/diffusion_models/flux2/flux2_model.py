@@ -8,6 +8,7 @@ from toolkit.config_modules import GenerateImageConfig, ModelConfig
 from toolkit.metadata import get_meta_for_safetensors
 from toolkit.models.base_model import BaseModel
 from toolkit.basic import flush
+from toolkit.memory_management import MemoryManager
 from toolkit.prompt_utils import PromptEmbeds
 from toolkit.samplers.custom_flowmatch_sampler import (
     CustomFlowMatchEulerDiscreteScheduler,
@@ -24,6 +25,7 @@ from toolkit.models.v2.vae.flux2_kl import (
     AutoEncoderParams,
     AutoEncoderSmallDecoderParams,
 )
+from toolkit.models.v2._mixin import _markers_from_header
 from safetensors.torch import load_file, save_file
 from PIL import Image
 import torch.nn.functional as F
@@ -116,37 +118,85 @@ class Flux2Model(BaseModel):
         return text_encoder, tokenizer
 
     def load_model(self):
-        dtype = self.torch_dtype
         self.print_and_status_update("Loading Flux2 model")
+        transformer = self._load_transformer_component()
+        text_encoder, tokenizer = self.load_te()
+        vae = self._load_vae_component()
+
+        self.noise_scheduler = Flux2Model.get_train_scheduler()
+        self.print_and_status_update("Making pipe")
+
+        pipe: Flux2Pipeline = Flux2Pipeline(
+            scheduler=self.noise_scheduler,
+            text_encoder=text_encoder,
+            tokenizer=tokenizer,
+            vae=vae,
+            transformer=None,
+            text_encoder_type=self.flux2_te_type,
+            is_guidance_distilled=self.flux2_is_guidance_distilled,
+        )
+        # for quantization, it works best to do these after making the pipe
+        pipe.transformer = transformer
+        self._finalize_components(pipe)
+
+    def _resolve_transformer_path(self):
         # will be updated if we detect a existing checkpoint in training folder
         model_path = self.model_config.name_or_path
         transformer_path = model_path
-
-        self.print_and_status_update("Loading transformer")
         # use local path if provided
         if os.path.exists(os.path.join(transformer_path, self.flux2_te_filename)):
             transformer_path = os.path.join(transformer_path, self.flux2_te_filename)
 
         if not os.path.exists(transformer_path):
-            # assume it is from the hub
-            transformer_path = huggingface_hub.hf_hub_download(
-                repo_id=model_path,
-                filename=self.flux2_te_filename,
-                token=HF_TOKEN,
+            # comfy-layout candidates under MODELS_PATH first (fp8mixed etc.
+            # carry their own quantization); the hub bf16 file is last resort
+            comfy_path = Flux2.resolve_comfy_weights(
+                model_path,
+                qtype=self.model_config.qtype if self.model_config.quantize else None,
             )
+            if comfy_path is not None:
+                transformer_path = comfy_path
+            else:
+                # assume it is from the hub
+                transformer_path = huggingface_hub.hf_hub_download(
+                    repo_id=model_path,
+                    filename=self.flux2_te_filename,
+                    token=HF_TOKEN,
+                )
+        return transformer_path
 
+    def _load_transformer_component(self):
+        self.print_and_status_update("Loading transformer")
+        transformer_path = self._resolve_transformer_path()
+        from toolkit.util.memlog import memlog
+        memlog("load: before safetensors load_file")
         transformer_state_dict = load_file(transformer_path, device="cpu")
-        transformer = Flux2.load_from_state_dict(
-            transformer_state_dict, dtype, config=self.get_flux2_params()
+        memlog("load: after safetensors load_file")
+        transformer_state_dict = _markers_from_header(
+            transformer_path, transformer_state_dict
         )
+        memlog("load: after quantization header")
+        transformer = Flux2.load_from_state_dict(
+            transformer_state_dict, self.torch_dtype, config=self.get_flux2_params()
+        )
+        from toolkit.util.memlog import memlog
+        memlog("after load_from_state_dict", model=transformer)
+        # release the 35 GB checkpoint state dict BEFORE pinning: with assign
+        # semantics the model already holds what it needs, and pinning during
+        # post_load would otherwise keep pageable + pinned alive at once
+        del transformer_state_dict
+        flush()
+        memlog("after del state_dict")
 
         # quantize + offload + placement, all driven by model_config
         transformer.aitk_post_load(**self.component_load_kwargs("transformer"))
+        memlog("transformer loaded+attached", model=transformer)
         flush()
+        return transformer
 
-        text_encoder, tokenizer = self.load_te()
-
+    def _load_vae_component(self):
         self.print_and_status_update("Loading VAE")
+        model_path = self.model_config.name_or_path
         vae_path = self.model_config.vae_path
 
         if os.path.exists(os.path.join(model_path, FLUX2_VAE_FILENAME)):
@@ -154,6 +204,16 @@ class Flux2Model(BaseModel):
 
         if vae_path is None:
             vae_path = self.flux2_vae_path
+
+        if vae_path is None or not os.path.exists(vae_path):
+            # local ComfyUI-style VAE first: $MODELS_PATH/vae/<file>
+            from toolkit.paths import MODELS_PATH
+
+            for cand_name in (FLUX2_VAE_FILENAME, "flux2-vae.safetensors"):
+                cand = os.path.join(MODELS_PATH, "vae", cand_name)
+                if os.path.exists(cand):
+                    vae_path = cand
+                    break
 
         if vae_path is None or not os.path.exists(vae_path):
             vae_filename = FLUX2_VAE_FILENAME
@@ -169,26 +229,11 @@ class Flux2Model(BaseModel):
                 filename=vae_filename,
                 token=HF_TOKEN,
             )
-        
+
         # config sniffed from the checkpoint (small-decoder detection)
-        vae = AutoEncoder.load_model(vae_path, dtype=dtype)
+        return AutoEncoder.load_model(vae_path, dtype=self.torch_dtype)
 
-        self.noise_scheduler = Flux2Model.get_train_scheduler()
-
-        self.print_and_status_update("Making pipe")
-
-        pipe: Flux2Pipeline = Flux2Pipeline(
-            scheduler=self.noise_scheduler,
-            text_encoder=text_encoder,
-            tokenizer=tokenizer,
-            vae=vae,
-            transformer=None,
-            text_encoder_type=self.flux2_te_type,
-            is_guidance_distilled=self.flux2_is_guidance_distilled,
-        )
-        # for quantization, it works best to do these after making the pipe
-        pipe.transformer = transformer
-
+    def _finalize_components(self, pipe: "Flux2Pipeline"):
         self.print_and_status_update("Preparing Model")
 
         text_encoder = [pipe.text_encoder]
@@ -209,12 +254,79 @@ class Flux2Model(BaseModel):
         flush()
 
         # save it to the model class
-        self.vae = vae
+        self.vae = pipe.vae
         self.text_encoder = text_encoder  # list of text encoders
         self.tokenizer = tokenizer  # list of tokenizers
         self.model = pipe.transformer
         self.pipeline = pipe
         self.print_and_status_update("Model Loaded")
+
+    # ------------------------------------------------------------------
+    # staged loading (train_config.staged_loading)
+    # full offload page-locks every weight in host RAM; a 35 GB transformer
+    # and an 18 GB TE pinned at the same time exhaust physical RAM at load.
+    # staged flow:
+    #   load_caching_components() -> datasets cache embeddings + latents ->
+    #   release_caching_components() -> load_diffusion_model()
+    # ------------------------------------------------------------------
+    def load_caching_components(self):
+        # phase 1: TE + VAE only, transformer stays on disk
+        self.print_and_status_update("Loading Flux2 model (staged: TE + VAE first)")
+        text_encoder, tokenizer = self.load_te()
+        vae = self._load_vae_component()
+        self.noise_scheduler = Flux2Model.get_train_scheduler()
+
+        pipe: Flux2Pipeline = Flux2Pipeline(
+            scheduler=self.noise_scheduler,
+            text_encoder=text_encoder,
+            tokenizer=tokenizer,
+            vae=vae,
+            transformer=None,
+            text_encoder_type=self.flux2_te_type,
+            is_guidance_distilled=self.flux2_is_guidance_distilled,
+        )
+        flush()
+        if self.model_config.low_vram:
+            pipe.text_encoder.to("cpu")
+        else:
+            pipe.text_encoder.to(self.device_torch)
+        pipe.text_encoder.requires_grad_(False)
+        pipe.text_encoder.eval()
+
+        self.vae = vae
+        self.text_encoder = [pipe.text_encoder]
+        self.tokenizer = [pipe.tokenizer]
+        self.model = None  # unet property reads None until the transformer loads
+        self.pipeline = pipe
+        from toolkit.util.memlog import memlog
+        memlog("caching components loaded (TE+VAE)", model=self.text_encoder[0])
+        self.print_and_status_update("Caching components loaded (transformer not loaded yet)")
+
+    def load_diffusion_model(self):
+        # staged phase 3: transformer last, all caches are already on disk
+        transformer = self._load_transformer_component()
+        self.pipeline.transformer = transformer
+        self.model = transformer
+        if self.model_config.low_vram:
+            transformer.to("cpu")
+        else:
+            transformer.to(self.device_torch)
+        flush()
+        self.print_and_status_update("Transformer loaded (staged)")
+
+    def release_caching_components(self):
+        # staged phase 2 cleanup: free the TE (unpin + meta) before the
+        # transformer pins its own weights. The VAE stays loaded — it is
+        # small and needed to decode samples without reloading it.
+        from toolkit.unloader import unload_text_encoder
+
+        self.print_and_status_update("Releasing text encoder after caching")
+        unload_text_encoder(self)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        flush()
+        from toolkit.util.memlog import memlog
+        memlog("text encoder released")
 
     def get_generation_pipeline(self):
         scheduler = Flux2Model.get_train_scheduler()

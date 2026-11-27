@@ -46,6 +46,51 @@ UNMANAGED_MODULES = [
 UNMANAGED_MODULES_INCLUDES = ["RotaryEmbedding", "Norm", "RotaryPosEmbed"]
 
 
+def _diag_gpu_move(sub, name, t, device, kind):
+    """Diagnostic before MemoryManager moves a resident param/buffer to the
+    compute device: what is being moved and how much VRAM is left."""
+    try:
+        free, total = torch.cuda.mem_get_info()
+        print(
+            f"[MM-DIAG] {kind} sub={type(sub).__name__} name={name} "
+            f"shape={tuple(t.shape)} dtype={t.dtype} from={t.device} to={device} "
+            f"bytes={t.numel() * t.element_size()} "
+            f"cuda_free={free} cuda_total={total} "
+            f"alloc={torch.cuda.memory_allocated()} "
+            f"reserved={torch.cuda.memory_reserved()}",
+            flush=True,
+        )
+    except Exception as e:
+        print(f"[MM-DIAG] probe failed: {e}", flush=True)
+
+
+def _diag_vram(tag):
+    """VRAM state via nvidia-smi (NVML): independent of the CUDA context, so
+    it still works after a sticky CUDA error has poisoned torch.cuda calls."""
+    import subprocess
+
+    try:
+        smi = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free,memory.used",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip().replace("\n", ";")
+        procs = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory",
+             "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip().replace("\n", " | ")
+        alloc = torch.cuda.memory_allocated() if torch.cuda.is_available() else -1
+        resv = torch.cuda.memory_reserved() if torch.cuda.is_available() else -1
+        print(
+            f"[MM-DIAG] VRAM[{tag}] smi_free/used_MiB={smi} procs={procs} "
+            f"torch_alloc={alloc} torch_reserved={resv}",
+            flush=True,
+        )
+    except Exception as e:
+        print(f"[MM-DIAG] VRAM[{tag}] probe failed: {e}", flush=True)
+
+
 class MemoryManager:
     def __init__(
         self,
@@ -110,6 +155,7 @@ class MemoryManager:
             return
 
         module._memory_manager = cls(module, device)
+        _diag_vram(f"attach-entry {type(module).__name__}")
 
         # override the to method to handle memory management
         module._mm_to = module.to
@@ -289,6 +335,7 @@ class MemoryManager:
         # on cpu and the first forward explodes on a device mismatch. Managed
         # layers (pinned-cpu weights, cpu-resident bouncing embeddings) are
         # skipped via their _layer_memory_manager.
+        _diag_vram(f"attach-resident-loop {type(module).__name__}")
         for sub in module.modules():
             if hasattr(sub, "_layer_memory_manager"):
                 continue
@@ -297,9 +344,11 @@ class MemoryManager:
             # swaps the Parameter in that case
             for name, p in list(sub.named_parameters(recurse=False)):
                 if p is not None and _storage_device(p) != device:
+                    _diag_gpu_move(sub, name, p, device, "param")
                     _move_own_param(sub, name, p, device)
             for name, b in sub._buffers.items():
                 if b is not None and b.device != device:
+                    _diag_gpu_move(sub, name, b, device, "buffer")
                     sub._buffers[name] = b.to(device)
 
     @classmethod

@@ -451,7 +451,6 @@ class BaseModel:
 
         return install_sample_step_hooks(self, pipeline)
 
-    @torch.no_grad()
     def generate_images(
             self,
             image_configs: List[GenerateImageConfig],
@@ -1570,7 +1569,7 @@ class BaseModel:
                 'training': self.unet.training,
                 'device': self.unet.device,
                 'requires_grad': unet_has_grad,
-            },
+            } if self.unet is not None else None,
         }
         if isinstance(self.text_encoder, list):
             self.device_state['text_encoder']: List[dict] = []
@@ -1645,15 +1644,16 @@ class BaseModel:
             else:
                 self.vae.eval()
             self.vae.to(state['vae']['device'])
-        if state['unet']['training']:
-            self.unet.train()
-        else:
-            self.unet.eval()
-        self.unet.to(state['unet']['device'])
-        if state['unet']['requires_grad']:
-            self.unet.requires_grad_(True)
-        else:
-            self.unet.requires_grad_(False)
+        if self.unet is not None and state.get('unet') is not None:
+            if state['unet']['training']:
+                self.unet.train()
+            else:
+                self.unet.eval()
+            self.unet.to(state['unet']['device'])
+            if state['unet']['requires_grad']:
+                self.unet.requires_grad_(True)
+            else:
+                self.unet.requires_grad_(False)
         if isinstance(self.text_encoder, list):
             for i, encoder in enumerate(self.text_encoder):
                 if isinstance(state['text_encoder'], list):

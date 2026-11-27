@@ -571,6 +571,10 @@ class TrainConfig:
         self.unload_text_encoder = kwargs.get('unload_text_encoder', False)
         # will toggle all datasets to cache text embeddings
         self.cache_text_embeddings: bool = kwargs.get('cache_text_embeddings', False)
+        # load TE + VAE first, cache all text embeddings and latents, release
+        # them, and only then load the transformer. For checkpoints whose
+        # page-locked weights do not fit in RAM when loaded together.
+        self.staged_loading: bool = kwargs.get('staged_loading', False)
         # merge all datasets into one file list so buckets/batches mix across folders;
         # reg datasets pool separately from non-reg ones
         self.pool_datasets: bool = kwargs.get('pool_datasets', False)

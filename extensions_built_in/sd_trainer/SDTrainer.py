@@ -150,6 +150,40 @@ class SDTrainer(BaseSDTrainProcess):
         except Exception:
             return self.sd.encode_prompt(prompt, control_images=self.get_blank_control_image(), **kwargs)
     
+    def cache_static_prompt_embeddings(self):
+        # Everything the train loop and sampler need from the text encoder at
+        # train time: unconditional prompt embeds, blank/trigger/DOP class
+        # embeds, and the sample prompt cache. Called inline from
+        # hook_before_train_loop (non-staged) or from staged loading phase 1
+        # BEFORE the TE is released. Every encode is guarded so repeat calls
+        # are no-ops.
+        if not getattr(self.sd, 'is_llm', False):
+            with torch.no_grad():
+                if self.unconditional_embeds is None:
+                    self.unconditional_embeds = self.encode_static_prompt(
+                        [self.train_config.unconditional_prompt],
+                        long_prompts=self.do_long_prompts,
+                    ).to(
+                        self.device_torch,
+                        dtype=self.sd.torch_dtype
+                    ).detach()
+
+        if self.train_config.unload_text_encoder or self.is_caching_text_embeddings:
+            if self.train_config.train_text_encoder:
+                raise ValueError("Cannot unload text encoder if training text encoder")
+            # cache embeddings
+            self.sd.text_encoder_to(self.device_torch)
+            with torch.no_grad():
+                if self.cached_blank_embeds is None:
+                    self.cached_blank_embeds = self.encode_static_prompt("")
+                if self.trigger_word is not None and self.cached_trigger_embeds is None:
+                    self.cached_trigger_embeds = self.encode_static_prompt(self.trigger_word)
+                if self.train_config.diff_output_preservation and self.cached_dop_class_embeds is None:
+                    self.cached_dop_class_embeds = self.encode_static_prompt(self.train_config.diff_output_preservation_class)
+                    self.diff_output_preservation_embeds = self.cached_dop_class_embeds
+                if self.sd.sample_prompts_cache is None:
+                    self.cache_sample_prompts()
+
     def cache_sample_prompts(self):
         if self.train_config.disable_sampling:
             return
@@ -314,16 +348,10 @@ class SDTrainer(BaseSDTrainProcess):
             # make sure model is on cpu for this part so we don't oom.
             self.sd.unet.to('cpu')
         
-        # cache unconditional embeds (blank prompt); text-generating models have no text encoder
-        if not getattr(self.sd, 'is_llm', False):
-            with torch.no_grad():
-                self.unconditional_embeds = self.encode_static_prompt(
-                    [self.train_config.unconditional_prompt],
-                    long_prompts=self.do_long_prompts,
-                ).to(
-                    self.device_torch,
-                    dtype=self.sd.torch_dtype
-                ).detach()
+        # cache everything the TE provides at train time (unconditional/blank/
+        # trigger/DOP embeds + sample prompt cache); text-generating models
+        # have no text encoder. No-op if already cached (staged loading).
+        self.cache_static_prompt_embeddings()
         
         if self.train_config.do_prior_divergence:
             self.do_prior_prediction = True
@@ -372,21 +400,14 @@ class SDTrainer(BaseSDTrainProcess):
 
         # handle unload text encoder
         if self.train_config.unload_text_encoder or self.is_caching_text_embeddings:
-            print_acc("Caching embeddings and unloading text encoder")
-            with torch.no_grad():
-                if self.train_config.train_text_encoder:
-                    raise ValueError("Cannot unload text encoder if training text encoder")
-                # cache embeddings
-                self.sd.text_encoder_to(self.device_torch)
-                self.cached_blank_embeds = self.encode_static_prompt("")
-                if self.trigger_word is not None:
-                    self.cached_trigger_embeds = self.encode_static_prompt(self.trigger_word)
-                if self.train_config.diff_output_preservation:
-                    self.cached_dop_class_embeds = self.encode_static_prompt(self.train_config.diff_output_preservation_class)
-                    self.diff_output_preservation_embeds = self.cached_dop_class_embeds
-                
-                self.cache_sample_prompts()
-                
+            if getattr(self, 'staged_loading', False):
+                # staged loading already cached all static embeddings and
+                # released the text encoder before the transformer loaded
+                pass
+            else:
+                print_acc("Caching embeddings and unloading text encoder")
+                self.cache_static_prompt_embeddings()
+
                 print_acc("\n***** UNLOADING TEXT ENCODER *****")
                 if self.is_caching_text_embeddings:
                     print_acc("Embeddings cached to disk. We dont need the text encoder anymore")
