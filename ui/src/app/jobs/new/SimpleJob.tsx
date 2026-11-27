@@ -471,13 +471,35 @@ export default function SimpleJob({
                 />
                 {jobConfig.config.process[0].model.layer_offloading && (
                   <div className="pt-2">
+                    <Checkbox
+                      label="Layer Offload Conductor"
+                      docKey="model.layer_offloading_conductor"
+                      checked={jobConfig.config.process[0].model.layer_offloading_conductor || false}
+                      onChange={value => {
+                        setJobConfig(value, 'config.process[0].model.layer_offloading_conductor')
+                        if (value && jobConfig.config.process[0].model.layer_offloading_conductor_fraction === undefined)
+                          setJobConfig(1.0, 'config.process[0].model.layer_offloading_conductor_fraction')
+                      }}
+                    />
                     <SliderInput
-                      label="Transformer Offload %"
+                      label="Transformer Offloaded %"
+                      docKey={
+                        jobConfig.config.process[0].model.layer_offloading_conductor
+                          ? 'model.layer_offloading_conductor_fraction'
+                          : 'model.layer_offloading_transformer_percent'
+                      }
                       value={Math.round(
-                        (jobConfig.config.process[0].model.layer_offloading_transformer_percent ?? 1) * 100,
+                        (jobConfig.config.process[0].model.layer_offloading_conductor
+                          ? (jobConfig.config.process[0].model.layer_offloading_conductor_fraction ?? 1)
+                          : (jobConfig.config.process[0].model.layer_offloading_transformer_percent ?? 1)) * 100,
                       )}
                       onChange={value =>
-                        setJobConfig(value * 0.01, 'config.process[0].model.layer_offloading_transformer_percent')
+                        setJobConfig(
+                          value * 0.01,
+                          jobConfig.config.process[0].model.layer_offloading_conductor
+                            ? 'config.process[0].model.layer_offloading_conductor_fraction'
+                            : 'config.process[0].model.layer_offloading_transformer_percent',
+                        )
                       }
                       min={0}
                       max={100}
@@ -485,6 +507,7 @@ export default function SimpleJob({
                     />
                     <SliderInput
                       label="Text Encoder Offload %"
+                      docKey="model.layer_offloading_text_encoder_percent"
                       value={Math.round(
                         (jobConfig.config.process[0].model.layer_offloading_text_encoder_percent ?? 1) * 100,
                       )}
@@ -495,42 +518,19 @@ export default function SimpleJob({
                       max={100}
                       step={1}
                     />
-                    <Checkbox
-                      label={
-                        <>
-                          Layer Offload Conductor{' '}
-                          <IoFlaskSharp className="inline text-yellow-500" name="Experimental" />{' '}
-                          <small>(async CUDA-stream weight streaming with a pinned-RAM/GPU ring — replaces legacy
-                          per-step offloading; needs gradient checkpointing)</small>
-                        </>
-                      }
-                      checked={jobConfig.config.process[0].model.layer_offloading_conductor || false}
-                      onChange={value => {
-                        setJobConfig(value, 'config.process[0].model.layer_offloading_conductor')
-                        if (value && jobConfig.config.process[0].model.layer_offloading_conductor_fraction === undefined)
-                          setJobConfig(1.0, 'config.process[0].model.layer_offloading_conductor_fraction')
-                      }}
-                      docKey="model.layer_offloading_conductor"
-                    />
                     {jobConfig.config.process[0].model.layer_offloading_conductor && (
                       <div className="pt-2">
-                        <SliderInput
-                          label="Conductor Offloaded % (100% = stream everything, max VRAM savings)"
-                          value={Math.round(
-                            (jobConfig.config.process[0].model.layer_offloading_conductor_fraction ?? 1) * 100,
-                          )}
+                        <Checkbox
+                          label="Async Transfers"
+                          docKey="model.layer_offloading_conductor_async"
+                          checked={jobConfig.config.process[0].model.layer_offloading_conductor_async ?? true}
                           onChange={value =>
-                            setJobConfig(
-                              value * 0.01,
-                              'config.process[0].model.layer_offloading_conductor_fraction',
-                            )
+                            setJobConfig(value, 'config.process[0].model.layer_offloading_conductor_async')
                           }
-                          min={0}
-                          max={100}
-                          step={1}
                         />
                         <Checkbox
-                          label="Conductor Activation Offloading"
+                          label="Activation Offloading"
+                          docKey="model.layer_offloading_conductor_activation_offloading"
                           checked={jobConfig.config.process[0].model.layer_offloading_conductor_activation_offloading || false}
                           onChange={value =>
                             setJobConfig(
@@ -538,15 +538,6 @@ export default function SimpleJob({
                               'config.process[0].model.layer_offloading_conductor_activation_offloading',
                             )
                           }
-                          docKey="model.layer_offloading_conductor_activation_offloading"
-                        />
-                        <Checkbox
-                          label="Conductor Async Transfers"
-                          checked={jobConfig.config.process[0].model.layer_offloading_conductor_async ?? true}
-                          onChange={value =>
-                            setJobConfig(value, 'config.process[0].model.layer_offloading_conductor_async')
-                          }
-                          docKey="model.layer_offloading_conductor_async"
                         />
                       </div>
                     )}

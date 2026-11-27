@@ -245,6 +245,81 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'model.layer_offloading_transformer_percent': {
+    title: 'Transformer Offloaded %',
+    description: (
+      <>
+        The percentage of the transformer&apos;s layers whose weights are held in system RAM instead of GPU VRAM and
+        swapped in on demand. Higher percentages use less VRAM and are slower; 100% offloads every layer. With the
+        Layer Offload Conductor enabled, this slider instead sets the conductor&apos;s streaming fraction (see the
+        Layer Offload Conductor info).
+      </>
+    ),
+  },
+  'model.layer_offloading_text_encoder_percent': {
+    title: 'Text Encoder Offload %',
+    description: (
+      <>
+        The percentage of the text encoder&apos;s layers held in system RAM and swapped in on demand. Text embeddings
+        are only computed for uncached batches, so offloading the text encoder is usually cheap; 100% is a good
+        default when VRAM is tight.
+      </>
+    ),
+  },
+  'model.layer_offloading_conductor': {
+    title: (
+      <>
+        Layer Offload Conductor{' '}
+        <span className="text-yellow-500">
+          ( <IoFlaskSharp className="inline text-yellow-500" name="Experimental" /> Experimental)
+        </span>
+      </>
+    ),
+    description: (
+      <>
+        An alternative offloader for the transformer that keeps all weights in pinned system RAM and streams them
+        through a small GPU-side buffer on a dedicated CUDA transfer stream, overlapping the transfers with
+        computation instead of stalling on every layer. Block weights are only on the GPU while that block runs, so
+        peak transformer VRAM is roughly the streaming window rather than the whole model.
+        <br />
+        <br />
+        Requires Gradient Checkpointing to be enabled — the conductor&apos;s block wrappers provide it. When this is
+        on, the transformer percentage slider sets how much of the transformer streams (0% keeps it fully resident);
+        the text encoder still uses the regular offloader.
+      </>
+    ),
+  },
+  'model.layer_offloading_conductor_fraction': {
+    title: 'Transformer Offloaded %',
+    description: (
+      <>
+        How much of the transformer the conductor streams through the GPU buffer. 100% gives the largest VRAM
+        savings, 0% leaves everything resident (the conductor then only adds overhead). Unlike the legacy offloader,
+        the transfers are pipelined, so even 100% is usually only slightly slower than keeping the model on the GPU
+        when quantized weights are used.
+      </>
+    ),
+  },
+  'model.layer_offloading_conductor_async': {
+    title: 'Async Transfers',
+    description: (
+      <>
+        Run the RAM-to-GPU weight transfers on a separate CUDA stream so they overlap with computation instead of
+        blocking each layer. Turn off only for debugging — synchronous transfers are slower but make profiling
+        easier.
+      </>
+    ),
+  },
+  'model.layer_offloading_conductor_activation_offloading': {
+    title: 'Activation Offloading',
+    description: (
+      <>
+        Additionally park the intermediate activations of offloaded blocks in system RAM while the backward pass
+        works on other blocks. Saves more VRAM at the cost of extra transfers; useful for full fine-tunes at high
+        resolutions.
+      </>
+    ),
+  },
   'model.qie.match_target_res': {
     title: 'Match Target Res',
     description: (
