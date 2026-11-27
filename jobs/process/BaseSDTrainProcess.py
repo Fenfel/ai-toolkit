@@ -2467,8 +2467,32 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 text_encoder_check = unwrap_model(text_encoder) if text_encoder is not None else None
                 is_te_offloaded = hasattr(text_encoder_check, '_memory_manager') if text_encoder_check is not None else False
 
+                # conductor offloading drives layers with python-side streams/events/
+                # ring windows — dynamo cannot trace through it (crashes or bakes
+                # stale state). Skip compiling a conductored transformer entirely.
+                _unet_root = unwrap_model(self.sd.unet)
+                is_unet_conductored = any(
+                    getattr(_m, '_layer_offload_conductor', None) is not None
+                    for _m in _unet_root.modules()
+                ) or getattr(_unet_root, '_layer_offload_conductor', None) is not None
+
                 is_unet_quantized = getattr(self.model_config, 'quantize', False)
                 is_quantized = is_unet_quantized or getattr(self.model_config, 'quantize_te', False)
+
+                # torch.compile + the async weight-staging pipeline is a known
+                # correctness hazard (ComfyUI fixed the same thing in f55c98a):
+                # the ring-slot bookkeeping is python-side state that freezes
+                # into the compiled graph, so layers overwrite each other's
+                # weights -> garbage samples. Make the offloader synchronous.
+                if is_unet_offloaded or is_te_offloaded:
+                    from toolkit.memory_management import manager_modules as _mm_mod
+                    if not _mm_mod._MM_SYNC_BOUNCE:
+                        _mm_mod._MM_SYNC_BOUNCE = True
+                        print_acc(
+                            "torch.compile with layer offloading detected: disabling the async "
+                            "offload staging pipeline (transfers made synchronous). Training will "
+                            "be slightly slower than pipelined offloading but correct."
+                        )
 
                 if not is_unet_offloaded:
                     self.sd.unet.to(self.device_torch)
@@ -2542,6 +2566,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                             if hasattr(block, '_hf_hook'):
                                 continue
 
+                            if getattr(block, '_aitk_conductor_wrapped', False):
+                                # conductor streams weights with python-side ring/streams;
+                                # inductor cannot trace it (and block state is shared with
+                                # the offload windows)
+                                continue
+
                             compiled_refs.append((block_list, i, block))
                             block_list[i] = torch.compile(
                                 block,
@@ -2569,6 +2599,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         )
                         print_acc("The first forward pass will be slow during compile. This is normal.")
                         print_acc("If you are experiencing issues, disable block_compile.")
+                    elif is_unet_conductored:
+                        print_acc(
+                            "All transformer blocks are conductor-offloaded: "
+                            "skipping block torch.compile (offload streams are not traceable)."
+                        )
                     else:
                         print_acc(
                             f"No individual transformer blocks found; "
@@ -2584,7 +2619,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                             )
                             compile_fullgraph = False
 
-                        if compile_mode == 'default':
+                        if is_unet_conductored:
+                            print_acc(
+                                "Layer offload conductor is active on the transformer: "
+                                "skipping torch.compile (offload streams are not traceable)."
+                            )
+                        elif compile_mode == 'default':
                             self.sd.unet = torch.compile(
                                 self.sd.unet,
                                 dynamic=compile_dynamic,
@@ -2619,7 +2659,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         )
                         compile_fullgraph = False
 
-                    if compile_mode == 'default':
+                    if is_unet_conductored:
+                        print_acc(
+                            "Layer offload conductor is active on the transformer: "
+                            "skipping whole-model torch.compile (offload streams are not "
+                            "traceable). Set layer_offloading_conductor:false to compile."
+                        )
+                    elif compile_mode == 'default':
                         self.sd.unet = torch.compile(
                             self.sd.unet,
                             dynamic=compile_dynamic,

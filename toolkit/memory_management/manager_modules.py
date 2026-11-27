@@ -26,6 +26,16 @@ _DEVICE_STATE = {}
 # stalling on a per-layer sync. Override with AI_TOOLKIT_OFFLOAD_DEPTH.
 PIPELINE_DEPTH = int(os.environ.get("AI_TOOLKIT_OFFLOAD_DEPTH", "4"))
 
+# Set True when torch.compile is enabled for an offloaded model. The ring-slot
+# staging below is python-side state (slot counters advanced at trace time,
+# slot buffers written as captured constants) — once a block is compiled the
+# slot assignments freeze into the graph and layers overwrite each other's
+# weights, producing garbage output. Same failure mode and fix as ComfyUI's
+# "Disable offload stream when torch compile" (f55c98a89f76). With this flag
+# the staging helpers materialize straight onto the compute stream (ordered,
+# no events, no slots) — slower than pipelining, but correct under compile.
+_MM_SYNC_BOUNCE = False
+
 
 def _get_device_state(device: torch.device):
     """Get or initialize per-device state."""
@@ -79,6 +89,11 @@ def _get_device_state(device: torch.device):
 def _stage_forward_weight(state, device, materialize, weight_cpu, bias_cpu):
     """H2D the next forward weight (+bias) into its ring slot; return (idx, w, b).
     Caller runs compute, then calls _release_forward_slot(state, idx)."""
+    if _MM_SYNC_BOUNCE:
+        # ordered copy on the compute stream; -1 = "no slot to release"
+        w = materialize(weight_cpu, device)
+        b = bias_cpu.to(device, non_blocking=True) if bias_cpu is not None else None
+        return -1, w, b
     d = state["depth"]
     idx = state["forward_clk"]
     state["forward_clk"] = (idx + 1) % d
@@ -96,12 +111,17 @@ def _stage_forward_weight(state, device, materialize, weight_cpu, bias_cpu):
 
 def _release_forward_slot(state, idx):
     # Slot is reusable once the compute stream finishes the op that read it.
+    if idx is None or idx < 0:
+        return
     state["fwd_slot_free"][idx].record()
 
 
 def _stage_backward_weight(state, device, materialize, weight_cpu):
     """H2D the next backward weight into its ring slot; return (idx, w).
     Caller runs grad-input compute, then _release_backward_weight_slot."""
+    if _MM_SYNC_BOUNCE:
+        w = materialize(weight_cpu)
+        return -1, w
     d = state["depth"]
     idx = state["backward_clk"]
     state["backward_clk"] = (idx + 1) % d
@@ -115,6 +135,8 @@ def _stage_backward_weight(state, device, materialize, weight_cpu):
 
 
 def _release_backward_weight_slot(state, idx):
+    if idx is None or idx < 0:
+        return
     state["bwd_slot_free"][idx].record()
 
 
@@ -129,6 +151,12 @@ def _stage_grads_to_cpu(state, idx, grad_w_gpu, grad_b_gpu, weight_cpu, bias_cpu
     read we can't defer is grad accumulation: when the param already holds a
     .grad, AccumulateGrad does `grad += returned` on the engine thread the
     moment backward returns, so block here until the copy has landed."""
+    if _MM_SYNC_BOUNCE:
+        # synchronous D2H on the compute stream: no grad-stream events to
+        # freeze into a compiled graph, and the result is host-ready at return
+        grad_w_cpu = grad_w_gpu.to("cpu") if grad_w_gpu is not None else None
+        grad_b_cpu = grad_b_gpu.to("cpu") if grad_b_gpu is not None else None
+        return grad_w_cpu, grad_b_cpu
     gs = state["transfer_grad_stream"]
     state["grad_compute_done"][idx].record()  # on the compute stream
     grad_w_cpu = grad_b_cpu = None
