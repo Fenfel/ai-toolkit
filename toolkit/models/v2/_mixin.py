@@ -28,7 +28,7 @@ from typing import Dict, List, Optional
 
 import torch
 from huggingface_hub import hf_hub_download
-from safetensors.torch import load_file
+from toolkit.util.safetensors_stream import load_state_dict_low_peak
 from tqdm import tqdm
 
 from diffusers.configuration_utils import ConfigMixin
@@ -636,7 +636,11 @@ class OstrisModelMixin:
         **kwargs,
     ):
         cls._readahead(file_path)
-        state_dict = _markers_from_header(file_path, load_file(file_path))
+        # load_file() doubles the checkpoint in committed memory (file mapping +
+        # tensor copies); the streaming reader keeps the peak at one tensor.
+        state_dict = _markers_from_header(
+            file_path, load_state_dict_low_peak(file_path)
+        )
         return cls.load_from_state_dict(
             state_dict,
             dtype,

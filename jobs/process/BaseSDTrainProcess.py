@@ -285,6 +285,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self._sample_inner(step, is_first)
 
     def _sample_inner(self, step=None, is_first=False):
+        from toolkit.util.memlog import memlog
+        memlog(f"sample: _sample_inner enter step={step}")
         flush()
         sample_folder = os.path.join(self.save_root, 'samples')
         gen_img_config_list = []
@@ -1985,7 +1987,21 @@ class BaseSDTrainProcess(BaseTrainProcess):
         # The loader already set the non-quantized parameter/compute dtype.
         from toolkit.util.memlog import memlog
         memlog("before training model placement", model=unet)
-        if any(getattr(m, "is_ostris_quantized", False) for m in unet.modules()):
+        # The conductor owns block placement. Hoisting the whole transformer here
+        # puts the full checkpoint (30+ GB) into VRAM only for the attach below to
+        # stage it back into its pinned CPU cache — 2x the weights alive at once,
+        # commit/VRAM peaked at sample time, and the first sample starts with the
+        # GPU already full. Leave it where the loader put it; the conductor's
+        # materialize() places the resident set and streams the blocks.
+        if (
+            self.network_config is not None
+            and getattr(self.model_config, "layer_offloading_conductor", False)
+        ):
+            print_acc(
+                "Conductor offloading enabled: skipping bulk model placement, "
+                "the conductor places blocks at attach."
+            )
+        elif any(getattr(m, "is_ostris_quantized", False) for m in unet.modules()):
             unet.to(self.device_torch)
         else:
             unet.to(self.device_torch, dtype=dtype)
@@ -2233,6 +2249,25 @@ class BaseSDTrainProcess(BaseTrainProcess):
                             "resident and the conductor only adds overhead. Raise "
                             "layer_offloading_conductor_fraction (0.5-1.0 typical)."
                         )
+                    # after attach: where the weights actually live (pinned CPU cache +
+                    # GPU ring are param views, so the census sees them), and hand the
+                    # staging's freed GPU blocks back to the driver - a 30GB model that
+                    # was hoisted before attach leaves its blocks in the caching
+                    # allocator's pool, which looks like "the weights got duplicated".
+                    from toolkit.util.memlog import memlog as _memlog
+                    _memlog("conductor attached", model=_conductor_unet)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    # the host side needs its own release. The pinned arena and
+                    # GPU ring are staged while the pageable originals are still
+                    # alive, and the freed originals stay charged to the process
+                    # (peak_commit +31.5GiB measured on a 33GiB fp8 transformer)
+                    # until torch returns its host pools.
+                    try:
+                        torch._C._host_emptyCache()
+                    except Exception:
+                        pass
+                    _memlog("after conductor empty_cache", model=_conductor_unet)
 
             if self.embed_config is not None:
                 # we are doing embedding training as well

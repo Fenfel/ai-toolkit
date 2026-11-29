@@ -5,6 +5,22 @@ import ctypes
 import ctypes.wintypes
 
 
+def _enable_crash_dumps():
+    """Dump a Python stack on a native crash. A job that dies mid-sample with
+    no traceback in the log is an access violation (or a hard CUDA fault), not
+    an OOM - without this the only evidence is 'process exited unexpectedly'."""
+    try:
+        import faulthandler
+
+        if not faulthandler.is_enabled():
+            faulthandler.enable()
+    except Exception:
+        pass
+
+
+_enable_crash_dumps()
+
+
 def _ctypes():
     kernel32 = ctypes.windll.kernel32
     psapi = ctypes.windll.psapi

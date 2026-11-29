@@ -97,6 +97,24 @@ UNET_IN_CHANNELS = 4  # Stable Diffusion の in_channels は 4 で固定。XLも
 # VAE_SCALE_FACTOR = 8  # 2 ** (len(vae.config.block_out_channels) - 1) = 8
 
 
+def model_has_quantized_weight_buffers(model) -> bool:
+    """True if any module stores its weight in quantized buffers (Ostris backends).
+
+    PITFALL: OstrisLinear has no `weight` parameter - the quantized representation
+    lives in backend-owned float8/int8 buffers. A generic `.to(dtype=...)` on such a
+    model does NOT change activations; it casts the STORAGE, so fp8 (1 byte/weight)
+    becomes bf16 (2 bytes/weight) and the checkpoint permanently doubles in RAM. The
+    forward still works (the backend dequantizes whatever dtype it is handed), so the
+    only symptom is memory: ~2x model bytes appearing right around the first sample.
+    Mirrors the guard in BaseSDTrainProcess model placement - do not diverge.
+    """
+    if model is None:
+        return False
+    return any(
+        getattr(m, "is_ostris_quantized", False) for m in model.modules()
+    )
+
+
 class BaseModel:
     # override these in child classes
     arch = None
@@ -488,12 +506,17 @@ class BaseModel:
             if len(unique_network_weights) == 1 and network.can_merge_in:
                 can_merge_in = True
                 merge_multiplier = unique_network_weights.pop()
+                from toolkit.util.memlog import memlog as _memlog
+                _memlog("sample: before merge_in", model=self.unet)
                 network.merge_in(merge_weight=merge_multiplier)
+                _memlog("sample: after merge_in", model=self.unet)
         else:
             network = BlankNetwork()
 
         self.save_device_state()
         self.set_device_state_preset('generate')
+        from toolkit.util.memlog import memlog as _memlog
+        _memlog("sample: after generate preset", model=self.unet)
 
         # save current seed state for training
         rng_state = torch.get_rng_state()
@@ -505,6 +528,7 @@ class BaseModel:
                 pipeline.set_progress_bar_config(disable=True)
             except:
                 pass
+            _memlog("sample: after pipeline built", model=self.unet)
 
         unwrap_step_hooks = self._install_sample_step_hooks(pipeline)
         from toolkit.sample_sigmas import install_sample_sigma_override
@@ -790,6 +814,7 @@ class BaseModel:
 
         unwrap_step_hooks()
         unwrap_sigma_override()
+        _memlog("sample: after image loop", model=self.unet)
         # clear pipeline and cache to reduce vram usage
         del pipeline
         torch.cuda.empty_cache()
@@ -804,7 +829,12 @@ class BaseModel:
             network.train()
             network.multiplier = start_multiplier
 
-        self.unet.to(self.device_torch, dtype=self.torch_dtype)
+        # keep the device move, skip the dtype cast on quantized models - see
+        # model_has_quantized_weight_buffers (casts fp8 storage to bf16 = 2x RAM)
+        if model_has_quantized_weight_buffers(self.unet):
+            self.unet.to(self.device_torch)
+        else:
+            self.unet.to(self.device_torch, dtype=self.torch_dtype)
         if network.is_merged_in:
             network.merge_out(merge_multiplier)
         # self.tokenizer.to(original_device_dict['tokenizer'])
@@ -1031,7 +1061,7 @@ class BaseModel:
                 self.unet.to(self.device_torch)
             except Exception as e:
                 pass
-        if self.unet.dtype != self.torch_dtype:
+        if self.unet.dtype != self.torch_dtype and not model_has_quantized_weight_buffers(self.unet):
             self.unet = self.unet.to(dtype=self.torch_dtype)
             
         # check if get_noise prediction has guidance_embedding_scale
@@ -1638,18 +1668,24 @@ class BaseModel:
         self.device_state = None
 
     def set_device_state(self, state):
+        from toolkit.util.memlog import memlog as _memlog
         if self.vae is not None and state.get('vae') is not None:
             if state['vae']['training']:
                 self.vae.train()
             else:
                 self.vae.eval()
             self.vae.to(state['vae']['device'])
+            _memlog(f"set_device_state: vae -> {state['vae']['device']}")
         if self.unet is not None and state.get('unet') is not None:
             if state['unet']['training']:
                 self.unet.train()
             else:
                 self.unet.eval()
             self.unet.to(state['unet']['device'])
+            _memlog(
+                f"set_device_state: unet -> {state['unet']['device']}",
+                model=self.unet,
+            )
             if state['unet']['requires_grad']:
                 self.unet.requires_grad_(True)
             else:

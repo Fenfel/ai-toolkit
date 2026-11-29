@@ -1688,6 +1688,44 @@ def attach_layer_offload_conductor(
     model._aitk_conductor_orig_to = orig_to
     model.to = conductor_to
 
+    # PITFALL: nn.Module.to() on a PARENT container (a generation pipeline that
+    # holds this transformer) never goes through the wrapper above - it walks its
+    # children through _apply. A raw move there replaces every tensor the ring
+    # caches point at, so the conductor keeps streaming dead memory: samples come
+    # out garbage and it usually ends in a hard native crash with no traceback.
+    # Guard _apply the same way, inferring the caller's intent from the
+    # transform itself (it is just a tensor -> tensor function).
+    orig_apply = model._apply
+
+    def conductor_apply(fn, recurse=True, *args, **kwargs):
+        # our own placement code routes through _apply too - do not re-enter
+        if getattr(conductor, "_aitk_in_placement", False):
+            return orig_apply(fn, recurse, *args, **kwargs)
+        probe = torch.zeros(1)
+        try:
+            moved = fn(probe)
+        except Exception:
+            return orig_apply(fn, recurse, *args, **kwargs)
+        if moved.device.type != probe.device.type:
+            conductor._aitk_in_placement = True
+            try:
+                if device_equals(moved.device, train_device):
+                    conductor.materialize()
+                else:
+                    # cpu or any other target: the conductor owns placement
+                    conductor.evict()
+            finally:
+                conductor._aitk_in_placement = False
+            return model
+        if moved.dtype != probe.dtype:
+            # a dtype cast on a quantized model inflates the storage (fp8 ->
+            # bf16 = 2x bytes) and the load path picked these dtypes on purpose
+            return model
+        return orig_apply(fn, recurse, *args, **kwargs)
+
+    model._aitk_conductor_orig_apply = orig_apply
+    model._apply = conductor_apply
+
     conductor.materialize()
     return conductor
 
@@ -1703,4 +1741,8 @@ def detach_layer_offload_conductor(model: nn.Module):
         if orig_to is not None:
             model.to = orig_to
             del model._aitk_conductor_orig_to
+        orig_apply = getattr(model, "_aitk_conductor_orig_apply", None)
+        if orig_apply is not None:
+            model._apply = orig_apply
+            del model._aitk_conductor_orig_apply
         del model._layer_offload_conductor

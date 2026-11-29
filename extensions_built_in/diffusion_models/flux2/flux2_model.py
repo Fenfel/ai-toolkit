@@ -26,7 +26,8 @@ from toolkit.models.v2.vae.flux2_kl import (
     AutoEncoderSmallDecoderParams,
 )
 from toolkit.models.v2._mixin import _markers_from_header
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
+from toolkit.util.safetensors_stream import load_state_dict_low_peak
 from PIL import Image
 import torch.nn.functional as F
 
@@ -170,7 +171,9 @@ class Flux2Model(BaseModel):
         transformer_path = self._resolve_transformer_path()
         from toolkit.util.memlog import memlog
         memlog("load: before safetensors load_file")
-        transformer_state_dict = load_file(transformer_path, device="cpu")
+        # streaming read: load_file() commits the file mapping AND a full copy
+        # of every tensor, i.e. 2x the checkpoint for the duration of the call.
+        transformer_state_dict = load_state_dict_low_peak(transformer_path)
         memlog("load: after safetensors load_file")
         transformer_state_dict = _markers_from_header(
             transformer_path, transformer_state_dict
